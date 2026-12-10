@@ -14,3 +14,20 @@ jobs:
           cargo test -p wordcraft-engine --lib 2>&1 | tee out.txt | tail -5
           echo "=== lines about the review tests and results ==="
           grep -E "a_reply|test result|FAILED|panicked" out.txt || true
+  without-fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Put the previous comments.rs back, keep the new tests
+        run: |
+          git checkout origin/fix/10212-reply-anchor -- crates/engine/src/cmd/review/comments.rs
+          git diff --cached --stat
+      - name: The two new tests against the previous code
+        run: |
+          cargo test -p wordcraft-engine --lib a_reply_ 2>&1 | tee out.txt | tail -5
+          echo "=== lines about the new tests and results ==="
+          grep -E "a_reply|test result|FAILED|panicked|assertion|left|right|marks" out.txt || true
