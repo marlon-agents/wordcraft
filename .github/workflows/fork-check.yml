@@ -1,0 +1,16 @@
+name: fork check
+on:
+  push:
+    branches: ["scratch/**"]
+jobs:
+  with-fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Engine lib tests with the fix
+        run: |
+          cargo test -p wordcraft-engine --lib 2>&1 | tee out.txt | tail -5
+          echo "=== lines about the review tests and results ==="
+          grep -E "a_reply|test result|FAILED|panicked" out.txt || true
