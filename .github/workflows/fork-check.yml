@@ -1,91 +1,142 @@
-name: fork review checks
+name: fork PR review verification
 on:
   push:
     branches: ["scratch/check-10212"]
+permissions:
+  contents: read
 jobs:
-  check:
+  pr-10248:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 312f60cf5ce408b5866956430442af05cfbc6e86
+          ref: aa0fe3e2cb1056b6d91c779e86cb9990db8bf402
           persist-credentials: false
-      - name: Apply the proposed review changes
+      - name: Apply verified local diff for testing
         run: |
           git apply <<'PATCH'
           diff --git a/crates/engine/src/cmd/review/comments.rs b/crates/engine/src/cmd/review/comments.rs
-          index 1491c36..0b6439d 100644
+          index 0b6439d..930b8f7 100644
           --- a/crates/engine/src/cmd/review/comments.rs
           +++ b/crates/engine/src/cmd/review/comments.rs
-          @@ -92,7 +92,11 @@ fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
-               // different ones.
-               let mut start: Option<Pos> = None;
-               let mut end: Option<Pos> = None;
-          -    let stories: Vec<StoryRef> = s.doc.shown_stories();
-          +    // A reply can be added by ID even when the comment's header or other story is hidden.
-          +    // Search stored document stories, but not the comments' own text.
-          +    let stories = std::iter::once(StoryRef::Body)
-          +        .chain(s.doc.parts.iter().filter(|(_, part)| part.kind != PartKind::Comment).map(|(&id, _)| StoryRef::Part(id)));
-          +    let stories: Vec<_> = stories.collect();
-               'find: for story in stories {
-                   for path in s.doc.para_paths(story) {
-                       let Some(para) = s.doc.para(story, &path) else { continue };
-          @@ -126,7 +130,7 @@ fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
+          @@ -130,7 +130,8 @@ fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
                for (at, object) in marks {
                    s.doc.insert_object(&at, object, &props)?;
                    // Keep the caret or selection on the text it was on: the marker went in before it.
-          -        for pt in [&mut s.sel.anchor, &mut s.sel.focus] {
-          +        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()) {
+          -        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()) {
+          +        let saved = s.hf_return.iter_mut().flat_map(|sel| [&mut sel.anchor, &mut sel.focus]);
+          +        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()).chain(saved) {
                        if pt.story == at.story && pt.path == at.path && pt.off >= at.off {
                            pt.off += width;
                        }
           diff --git a/crates/engine/src/cmd/review/tests.rs b/crates/engine/src/cmd/review/tests.rs
-          index 2f6cb6e..f4e0ac4 100644
+          index f4e0ac4..ba1978e 100644
           --- a/crates/engine/src/cmd/review/tests.rs
           +++ b/crates/engine/src/cmd/review/tests.rs
-          @@ -1415,6 +1415,31 @@ fn comment_in_header_version(s: &mut Session, option: &str, page: usize) -> (u64
-               header
+          @@ -1440,6 +1440,21 @@ fn a_reply_keeps_formatting_carried_by_backspace_at_the_same_text() {
+               assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
            }
            
           +#[test]
-          +fn a_reply_is_anchored_in_a_temporarily_hidden_header() {
-          +    let mut s = Session::new(Document::new());
-          +    let option = "layout.differentFirstPage";
-          +    let (root, story) = comment_in_header_version(&mut s, option, 0);
-          +    let reply = s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
-          +    s.run(option, &json!({"value": true})).unwrap();
-          +    assert!(listed(&mut s).contains(&(reply, Some(story))), "the reply has a stored anchor in the header after reopening it");
-          +}
-          +
-          +#[test]
-          +fn a_reply_keeps_formatting_carried_by_backspace_at_the_same_text() {
-          +    let mut s = Session::new(Document::from_text("hello worldX"));
+          +fn a_reply_from_a_header_preserves_the_body_caret_on_return() {
+          +    let mut s = Session::new(Document::from_text("hello world"));
           +    s.view.proofing = false;
           +    s.run("select.text", &json!({"text": "hello"})).unwrap();
           +    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
-          +    s.run("select.text", &json!({"text": "X"})).unwrap();
-          +    s.run("format.bold", &json!({"value": true})).unwrap();
           +    s.run("caret.docEnd", &json!({})).unwrap();
-          +    s.run("text.backspace", &json!({})).unwrap();
-          +    assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
+          +    s.run("insert.editHeader", &json!({"page": 0})).unwrap();
+          +    s.run("text.insert", &json!({"text": "header"})).unwrap();
           +    s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap();
-          +    assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
+          +    s.run("insert.closeHeader", &json!({})).unwrap();
+          +    s.run("text.insert", &json!({"text": "!"})).unwrap();
+          +    assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body), "hello world!");
           +}
           +
            /// A first-page or even-page header is hidden while its option is off: its comments have no
            /// anchor and Next skips them.
            #[test]
           PATCH
-      - name: Focused reply tests with changes
-        run: cargo test --locked -p wordcraft-engine --lib a_reply_
-      - name: Show the two new tests fail before the changes
+      - name: Run focused test
+        run: cargo test --locked -p wordcraft-engine --lib a_reply_from_a_header_preserves_the_body_caret_on_return
+      - name: Confirm the new ordinary behavior test fails on the prior implementation
         run: |
           git restore -- crates/engine/src/cmd/review/comments.rs
-          if cargo test --locked -p wordcraft-engine --lib a_reply_ > /tmp/reply-baseline.log 2>&1; then
-            cat /tmp/reply-baseline.log
+          if cargo test --locked -p wordcraft-engine --lib a_reply_from_a_header_preserves_the_body_caret_on_return > prior.log 2>&1; then
+            cat prior.log
             exit 1
           fi
-          cat /tmp/reply-baseline.log
-          grep -E 'a_reply_is_anchored_in_a_temporarily_hidden_header .*FAILED' /tmp/reply-baseline.log
-          grep -E 'a_reply_keeps_formatting_carried_by_backspace_at_the_same_text .*FAILED' /tmp/reply-baseline.log
+          cat prior.log
+          grep -E 'a_reply_from_a_header_preserves_the_body_caret_on_return.*FAILED' prior.log
+  pr-10016:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5fbb5db116ab97e3ba7df02767210398a3056d1a
+          persist-credentials: false
+      - name: Apply verified local diff for testing
+        run: |
+          git apply <<'PATCH'
+          diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+          index eba344b..8a44f0a 100644
+          --- a/crates/engine/src/tests.rs
+          +++ b/crates/engine/src/tests.rs
+          @@ -9929,8 +9929,23 @@ fn html_and_rtf_exports_keep_a_chart_that_sits_inside_a_group() {
+                       assert!(String::from_utf8_lossy(&copy).contains(r#"alt="Grouped units chart""#), "{name}: the grouped chart is written");
+                   }
+                   let back = crate::io::open_bytes(name, &copy).unwrap();
+          -        let has_picture = back.body.iter().filter_map(|b| b.as_para()).any(|p| p.objects.iter().any(|o| matches!(o, InlineObject::Image { .. })));
+          -        assert!(has_picture, "{name}: the grouped chart comes back as a picture");
+          +        let pictures: Vec<_> = back
+          +            .body
+          +            .iter()
+          +            .filter_map(|b| b.as_para())
+          +            .flat_map(|p| &p.objects)
+          +            .filter_map(|o| {
+          +                let InlineObject::Image { media, alt, .. } = o else { return None };
+          +                Some((media, alt))
+          +            })
+          +            .collect();
+          +        let [(media, alt)] = pictures.as_slice() else { panic!("{name}: expected exactly one exported chart image") };
+          +        let pixels = image::load_from_memory(&back.media[*media]).unwrap().to_rgba8();
+          +        assert!(pixels.pixels().any(|p| p[3] > 0 && p[0].abs_diff(p[2]) > 25), "{name}: the image contains colored chart bars");
+          +        // The pinned RTF writer does not serialize image descriptions; HTML and XHTML do.
+          +        if !name.ends_with(".rtf") {
+          +            assert_eq!(alt.as_str(), "Grouped units chart", "{name}: alt text survives reopening");
+          +        }
+               }
+           }
+           
+          PATCH
+      - name: Run focused test
+        run: cargo test --locked -p wordcraft-engine --lib html_and_rtf_exports_keep_a_chart_that_sits_inside_a_group
+  pr-10120:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5e740217811046acc0d579ed33348dbc9631530a
+          persist-credentials: false
+      - name: Apply verified local diff for testing
+        run: |
+          git apply <<'PATCH'
+          diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+          index c98944a..ab7ca36 100644
+          --- a/crates/engine/src/tests.rs
+          +++ b/crates/engine/src/tests.rs
+          @@ -17537,6 +17537,9 @@ fn a_protected_document_is_saved_as_an_encrypted_template() {
+                   let path = dir.join(name);
+                   s.run("file.saveTemplate", &json!({"path": path.to_string_lossy()})).unwrap();
+                   assert!(wordcraft_docx::is_encrypted(&std::fs::read(&path).unwrap()), "{name} is written encrypted");
+          +        let (opened, encrypted) = crate::io::open_path_with(&path, Some("hunter2")).unwrap();
+          +        assert!(encrypted, "{name} reopens as an encrypted template");
+          +        assert_eq!(opened.plain_text(StoryRef::Body), "Quarterly numbers", "{name} retains the document text");
+               }
+               let _ = std::fs::remove_dir_all(&dir);
+           }
+          PATCH
+      - name: Run focused test
+        run: cargo test --locked -p wordcraft-engine --lib a_protected_document_is_saved_as_an_encrypted_template
