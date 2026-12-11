@@ -1,33 +1,91 @@
-name: fork check
+name: fork review checks
 on:
   push:
-    branches: ["scratch/**"]
+    branches: ["scratch/check-10212"]
 jobs:
-  with-fix:
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Engine lib tests with the fix
-        run: |
-          cargo test -p wordcraft-engine --lib 2>&1 | tee out.txt | tail -5
-          echo "=== lines about the review tests and results ==="
-          grep -E "a_reply|test result|FAILED|panicked" out.txt || true
-  without-fix:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Put the previous comments.rs back, keep the new tests
+          ref: 312f60cf5ce408b5866956430442af05cfbc6e86
+          persist-credentials: false
+      - name: Apply the proposed review changes
         run: |
-          git checkout origin/fix/10212-reply-anchor -- crates/engine/src/cmd/review/comments.rs
-          git diff --cached --stat
-      - name: The two new tests against the previous code
+          git apply <<'PATCH'
+          diff --git a/crates/engine/src/cmd/review/comments.rs b/crates/engine/src/cmd/review/comments.rs
+          index 1491c36..0b6439d 100644
+          --- a/crates/engine/src/cmd/review/comments.rs
+          +++ b/crates/engine/src/cmd/review/comments.rs
+          @@ -92,7 +92,11 @@ fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
+               // different ones.
+               let mut start: Option<Pos> = None;
+               let mut end: Option<Pos> = None;
+          -    let stories: Vec<StoryRef> = s.doc.shown_stories();
+          +    // A reply can be added by ID even when the comment's header or other story is hidden.
+          +    // Search stored document stories, but not the comments' own text.
+          +    let stories = std::iter::once(StoryRef::Body)
+          +        .chain(s.doc.parts.iter().filter(|(_, part)| part.kind != PartKind::Comment).map(|(&id, _)| StoryRef::Part(id)));
+          +    let stories: Vec<_> = stories.collect();
+               'find: for story in stories {
+                   for path in s.doc.para_paths(story) {
+                       let Some(para) = s.doc.para(story, &path) else { continue };
+          @@ -126,7 +130,7 @@ fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
+               for (at, object) in marks {
+                   s.doc.insert_object(&at, object, &props)?;
+                   // Keep the caret or selection on the text it was on: the marker went in before it.
+          -        for pt in [&mut s.sel.anchor, &mut s.sel.focus] {
+          +        for pt in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().chain(s.pending_at.iter_mut()) {
+                       if pt.story == at.story && pt.path == at.path && pt.off >= at.off {
+                           pt.off += width;
+                       }
+          diff --git a/crates/engine/src/cmd/review/tests.rs b/crates/engine/src/cmd/review/tests.rs
+          index 2f6cb6e..f4e0ac4 100644
+          --- a/crates/engine/src/cmd/review/tests.rs
+          +++ b/crates/engine/src/cmd/review/tests.rs
+          @@ -1415,6 +1415,31 @@ fn comment_in_header_version(s: &mut Session, option: &str, page: usize) -> (u64
+               header
+           }
+           
+          +#[test]
+          +fn a_reply_is_anchored_in_a_temporarily_hidden_header() {
+          +    let mut s = Session::new(Document::new());
+          +    let option = "layout.differentFirstPage";
+          +    let (root, story) = comment_in_header_version(&mut s, option, 0);
+          +    let reply = s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap()["id"].as_u64().unwrap();
+          +    s.run(option, &json!({"value": true})).unwrap();
+          +    assert!(listed(&mut s).contains(&(reply, Some(story))), "the reply has a stored anchor in the header after reopening it");
+          +}
+          +
+          +#[test]
+          +fn a_reply_keeps_formatting_carried_by_backspace_at_the_same_text() {
+          +    let mut s = Session::new(Document::from_text("hello worldX"));
+          +    s.view.proofing = false;
+          +    s.run("select.text", &json!({"text": "hello"})).unwrap();
+          +    let root = s.run("review.newComment", &json!({"text": "root"})).unwrap()["id"].as_u64().unwrap();
+          +    s.run("select.text", &json!({"text": "X"})).unwrap();
+          +    s.run("format.bold", &json!({"value": true})).unwrap();
+          +    s.run("caret.docEnd", &json!({})).unwrap();
+          +    s.run("text.backspace", &json!({})).unwrap();
+          +    assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
+          +    s.run("review.reply", &json!({"id": root, "text": "reply"})).unwrap();
+          +    assert_eq!(s.waiting().and_then(|props| props.bold), Some(true));
+          +}
+          +
+           /// A first-page or even-page header is hidden while its option is off: its comments have no
+           /// anchor and Next skips them.
+           #[test]
+          PATCH
+      - name: Focused reply tests with changes
+        run: cargo test --locked -p wordcraft-engine --lib a_reply_
+      - name: Show the two new tests fail before the changes
         run: |
-          cargo test -p wordcraft-engine --lib a_reply_ 2>&1 | tee out.txt | tail -5
-          echo "=== lines about the new tests and results ==="
-          grep -E "a_reply|test result|FAILED|panicked|assertion|left|right|marks" out.txt || true
+          git restore -- crates/engine/src/cmd/review/comments.rs
+          if cargo test --locked -p wordcraft-engine --lib a_reply_ > /tmp/reply-baseline.log 2>&1; then
+            cat /tmp/reply-baseline.log
+            exit 1
+          fi
+          cat /tmp/reply-baseline.log
+          grep -E 'a_reply_is_anchored_in_a_temporarily_hidden_header .*FAILED' /tmp/reply-baseline.log
+          grep -E 'a_reply_keeps_formatting_carried_by_backspace_at_the_same_text .*FAILED' /tmp/reply-baseline.log
