@@ -2543,3 +2543,42 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
     inline.run("review.newComment", &json!({})).unwrap();
     assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
 }
+
+/// Old documents could store a reply and its parent link without body markers.
+#[test]
+fn a_reply_to_an_old_unanchored_reply_keeps_the_threads_range_in_docx() {
+    use wordcraft_doc::StoryRef;
+    use wordcraft_doc::para::{InlineObject, OBJ};
+    let mut s = Session::new(Document::new());
+    s.view.proofing = false;
+    s.run("document.setText", &json!({"text": "The final schedule is ready."})).unwrap();
+    s.run("select.text", &json!({"text": "final schedule"})).unwrap();
+    let root = s.run("review.newComment", &json!({"text": "Is this final?"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let old = s.run("review.reply", &json!({"id": root, "text": "Yes, it is."})).unwrap()["id"].as_u64().unwrap() as u32;
+    let path = s.doc.para_paths(StoryRef::Body).remove(0);
+    let para = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+    for off in para.object_offsets().into_iter().rev() {
+        if matches!(para.object_at(off), Some(InlineObject::CommentStart { id } | InlineObject::CommentEnd { id }) if *id == old) {
+            para.delete(off, off + OBJ.len_utf8()).unwrap();
+        }
+    }
+    let reopen = |s: &Session| wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    let mut s = Session::new(reopen(&s));
+    assert_eq!(s.doc.comments[&old].parent, Some(root));
+    assert!(!anchors(&s).contains(&(StoryRef::Body, old)), "this fixture is an old unanchored reply");
+
+    let new = s.run("review.reply", &json!({"id": old, "text": "Thank you."})).unwrap()["id"].as_u64().unwrap() as u32;
+    let s = Session::new(reopen(&s));
+    assert_eq!(s.doc.comments[&new].parent, Some(old));
+    let para = s.doc.para(StoryRef::Body, &path).unwrap();
+    for id in [old, new] {
+        assert!(
+            para.object_offsets().into_iter().any(|o| matches!(para.object_at(o), Some(InlineObject::CommentStart { id: x }) if *x == id)),
+            "reply {id} needs a start marker in the saved DOCX"
+        );
+        assert!(
+            para.object_offsets().into_iter().any(|o| matches!(para.object_at(o), Some(InlineObject::CommentEnd { id: x }) if *x == id)),
+            "reply {id} needs an end marker in the saved DOCX"
+        );
+    }
+}
