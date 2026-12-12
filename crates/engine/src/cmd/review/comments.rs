@@ -82,50 +82,61 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"id": id}))
 }
 
-/// Anchors a reply over the range of the comment that started its thread, as Word writes it: the
-/// reply's start marker just after the parent's start, its end marker just after the parent's end
-/// (#10212). Word does not show a reply whose anchor is missing from the story.
+/// Anchor the new reply beside its closest anchored parent. Older documents could keep the
+/// parent's comment text and parent link without either marker. Restore those missing anchors
+/// in this thread before adding the new reply; otherwise Word drops the older reply on save.
 fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
-    let props = Default::default();
+    let mut pending = vec![id];
+    let mut seen = BTreeSet::new();
+    let mut ancestor = Some(parent);
+    let positions = reply_anchor_positions(s);
+    while let Some(parent) = ancestor.filter(|id| seen.insert(*id)) {
+        let Some(comment) = s.doc.comments.get(&parent) else { break };
+        match positions.get(&parent) {
+            Some((Some(start), Some(end))) if start.story == end.story => {
+                return insert_reply_anchors(s, &pending, start.clone(), end.clone());
+            }
+            None => pending.push(parent),
+            _ => {} // Do not duplicate or move an anchor that is already present.
+        }
+        ancestor = comment.parent;
+    }
+    Ok(())
+}
+
+/// A comment's two marks can be in different paragraphs or in a hidden story.
+fn reply_anchor_positions(s: &Session) -> BTreeMap<u32, (Option<Pos>, Option<Pos>)> {
     let width = wordcraft_doc::para::OBJ.len_utf8();
-    // Find both of the parent's markers first: a comment over several paragraphs keeps them in
-    // different ones.
-    let mut start: Option<Pos> = None;
-    let mut end: Option<Pos> = None;
-    // A reply can be added by ID even when the comment's header or other story is hidden.
-    // Search stored document stories, but not the comments' own text.
+    let mut positions = BTreeMap::<u32, (Option<Pos>, Option<Pos>)>::new();
     let stories = std::iter::once(StoryRef::Body)
         .chain(s.doc.parts.iter().filter(|(_, part)| part.kind != PartKind::Comment).map(|(&id, _)| StoryRef::Part(id)));
-    let stories: Vec<_> = stories.collect();
-    'find: for story in stories {
+    for story in stories {
         for path in s.doc.para_paths(story) {
             let Some(para) = s.doc.para(story, &path) else { continue };
             for o in para.object_offsets() {
-                match para.object_at(o) {
-                    Some(InlineObject::CommentStart { id: x }) if *x == parent && start.is_none() => {
-                        start = Some(Pos { story, path: path.clone(), off: o + width });
-                    }
-                    Some(InlineObject::CommentEnd { id: x }) if *x == parent && end.is_none() => {
-                        end = Some(Pos { story, path: path.clone(), off: o + width });
-                    }
-                    _ => {}
+                let slot = match para.object_at(o) {
+                    Some(InlineObject::CommentStart { id }) => &mut positions.entry(*id).or_default().0,
+                    Some(InlineObject::CommentEnd { id }) => &mut positions.entry(*id).or_default().1,
+                    _ => continue,
+                };
+                if slot.is_none() {
+                    *slot = Some(Pos { story, path: path.clone(), off: o + width });
                 }
-            }
-            if start.is_some() && end.is_some() {
-                break 'find;
             }
         }
     }
-    let mut marks: Vec<(Pos, InlineObject)> = Vec::new();
-    if let Some(at) = end {
-        marks.push((at, InlineObject::CommentEnd { id }));
-    }
-    if let Some(at) = start {
-        marks.push((at, InlineObject::CommentStart { id }));
-    }
-    // In one paragraph the later position goes first, so the first insertion can't move the second.
-    if marks.len() == 2 && marks[0].0.story == marks[1].0.story && marks[0].0.path == marks[1].0.path && marks[0].0.off < marks[1].0.off {
-        marks.swap(0, 1);
+    positions
+}
+
+fn insert_reply_anchors(s: &mut Session, ids: &[u32], start: Pos, end: Pos) -> Result<(), CmdError> {
+    let props = Default::default();
+    let width = wordcraft_doc::para::OBJ.len_utf8();
+    let starts = ids.iter().copied().map(|id| (start.clone(), InlineObject::CommentStart { id }));
+    let ends = ids.iter().copied().map(|id| (end.clone(), InlineObject::CommentEnd { id }));
+    // Insert all marks at the later position first, so an earlier insertion cannot move it.
+    let mut marks = ends.chain(starts).collect::<Vec<_>>();
+    if start.path == end.path && end.off < start.off {
+        marks.rotate_left(ids.len());
     }
     for (at, object) in marks {
         s.doc.insert_object(&at, object, &props)?;
